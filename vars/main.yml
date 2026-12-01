@@ -9,6 +9,8 @@ wildfly_procesos:
   "18":
     nombre: "wildfly-18.0.1.Final"
     ruta_base: "/usr/local/bridge-server-rest-liverpool/appserver/wildfly-18.0.1.Final"
+    script_arranque: "/home/scripts/reStartWF_BridgeC.sh"
   "23":
     nombre: "wildfly-23.0.0.Final"
     ruta_base: "/home/dockers/wildfly-23.0.0.Final"
+    script_arranque: "/home/scripts/reStartWildflyAPP.sh"
