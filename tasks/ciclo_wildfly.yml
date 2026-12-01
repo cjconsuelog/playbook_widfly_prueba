@@ -1,0 +1,106 @@
+---
+# Cargamos la configuracion de la version actual del ciclo (version_actual = "18" o "23")
+- name: "Configurar variables para WildFly {{ version_actual }}"
+  ansible.builtin.set_fact:
+    wf_actual_nombre: "{{ wildfly_procesos[version_actual].nombre }}"
+    wf_actual_script: "{{ wildfly_procesos[version_actual].script_arranque }}"
+    wf_actual_pgrep: "java.*[w]ildfly-{{ version_actual }}"
+    wf_estado_inicial: "DESCONOCIDO"
+    wf_pids_detenidos: []
+    wf_pids_nuevos: []
+
+# -------------------------------------------------------------------------
+# 1. Revisar si esta version especifica esta arriba o abajo
+# -------------------------------------------------------------------------
+- name: "[WildFly {{ version_actual }}] 1. Validar estado inicial de {{ wf_actual_nombre }}"
+  ansible.builtin.command:
+    cmd: "pgrep -af '{{ wf_actual_pgrep }}'"
+  register: proceso_inicial
+  changed_when: false
+  failed_when: false
+
+- name: "[WildFly {{ version_actual }}] 2. Registrar PIDs iniciales"
+  ansible.builtin.set_fact:
+    wf_pids_detenidos: "{{ proceso_inicial.stdout_lines | map('split', ' ') | map('first') | list if proceso_inicial.rc == 0 else [] }}"
+    wf_estado_inicial: "{{ 'ARRIBA (PID: ' + (proceso_inicial.stdout_lines | map('split', ' ') | map('first') | join(', ')) + ')' if proceso_inicial.rc == 0 else 'ABAJO (No estaba corriendo)' }}"
+
+- name: "[WildFly {{ version_actual }}] Log: Estado detectado"
+  ansible.builtin.debug:
+    msg: "Servicio {{ wf_actual_nombre }} encontrado en estado: {{ wf_estado_inicial }}"
+
+# -------------------------------------------------------------------------
+# 2. Si estaba arriba, detenerlo y confirmar que haya bajado por completo
+# -------------------------------------------------------------------------
+- name: "[WildFly {{ version_actual }}] 3. Detener servicio activo y validar baja"
+  when: proceso_inicial.rc == 0
+  block:
+    - name: "[WildFly {{ version_actual }}] Log: Ejecutando baja forzada"
+      ansible.builtin.debug:
+        msg: "Enviando pkill -9 sobre {{ wf_actual_nombre }} (PID: {{ wf_pids_detenidos | join(', ') }})..."
+
+    # Ejecutamos el comando literal autorizado en sudoers
+    - name: "[WildFly {{ version_actual }}] Ejecutar sudo pkill -9 -f {{ wf_actual_nombre }}"
+      ansible.builtin.shell:
+        cmd: "printf '%s\\n' \"$PASS_CYBERARK\" | sudo -S -p '' pkill -9 -f {{ wf_actual_nombre }}"
+      environment:
+        PASS_CYBERARK: "{{ cyberark_retrieved_pass }}"
+      register: ejecucion_pkill
+      failed_when: ejecucion_pkill.rc not in [0, -9, 137]
+      changed_when: ejecucion_pkill.rc in [0, -9, 137]
+
+    # Validamos en kernel que el proceso haya desaparecido antes de levantar
+    - name: "[WildFly {{ version_actual }}] Validar que haya bajado por completo"
+      ansible.builtin.command:
+        cmd: "pgrep -af '{{ wf_actual_pgrep }}'"
+      register: validacion_post_baja
+      changed_when: false
+      failed_when: false
+      until: validacion_post_baja.rc != 0
+      retries: 5
+      delay: 2
+
+    - name: "[WildFly {{ version_actual }}] Confirmar eliminacion del proceso"
+      ansible.builtin.assert:
+        that:
+          - validacion_post_baja.rc != 0
+        fail_msg: "PROCESO_NO_BAJO ({{ wf_actual_nombre }}): Se ejecuto pkill -9 pero el PID {{ validacion_post_baja.stdout_lines }} sigue vivo."
+
+    - name: "[WildFly {{ version_actual }}] Log: Baja confirmada"
+      ansible.builtin.debug:
+        msg: "Baja exitosa: {{ wf_actual_nombre }} quedo completamente detenido."
+
+# -------------------------------------------------------------------------
+# 3. Levantar el servicio mediante su script autorizado y validar nuevo PID
+# -------------------------------------------------------------------------
+- name: "[WildFly {{ version_actual }}] 4. Ejecutar arranque: sudo /bin/sh {{ wf_actual_script }}"
+  ansible.builtin.shell:
+    cmd: "printf '%s\\n' \"$PASS_CYBERARK\" | sudo -S -p '' /bin/sh {{ wf_actual_script }}"
+  environment:
+    PASS_CYBERARK: "{{ cyberark_retrieved_pass }}"
+  register: ejecucion_arranque
+  changed_when: ejecucion_arranque.rc == 0
+
+- name: "[WildFly {{ version_actual }}] 5. Validar que {{ wf_actual_nombre }} este arriba (esperando JVM)"
+  ansible.builtin.command:
+    cmd: "pgrep -af '{{ wf_actual_pgrep }}'"
+  register: validacion_post_arranque
+  changed_when: false
+  failed_when: false
+  until: validacion_post_arranque.rc == 0
+  retries: 6
+  delay: 5
+
+- name: "[WildFly {{ version_actual }}] 6. Confirmar que levanto correctamente"
+  ansible.builtin.assert:
+    that:
+      - validacion_post_arranque.rc == 0
+    fail_msg: "FALLO_ARRANQUE ({{ wf_actual_nombre }}): Se ejecuto {{ wf_actual_script }} pero tras 30s no aparecio el proceso activo."
+
+- name: "[WildFly {{ version_actual }}] 7. Guardar resultado en la bitacora consolidada"
+  ansible.builtin.set_fact:
+    wf_pids_nuevos: "{{ validacion_post_arranque.stdout_lines | map('split', ' ') | map('first') | list }}"
+    bitacora_servicios: "{{ bitacora_servicios + ['WildFly ' + version_actual + ' (' + wf_actual_nombre + ') -> Inicial: ' + wf_estado_inicial + ' | Detenido PID: ' + (wf_pids_detenidos | join(', ') if wf_pids_detenidos | length > 0 else 'N/A') + ' | Nuevo PID Activo: ' + (validacion_post_arranque.stdout_lines | map('split', ' ') | map('first') | join(', '))] }}"
+
+- name: "[WildFly {{ version_actual }}] Log: Arranque confirmado"
+  ansible.builtin.debug:
+    msg: "Servicio {{ wf_actual_nombre }} levantado correctamente con nuevo PID: {{ wf_pids_nuevos | join(', ') }}"

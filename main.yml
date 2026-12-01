@@ -1,5 +1,5 @@
 ---
-- name: "Reinicio completo (baja y arranque) de WildFly mediante CyberArk CCP"
+- name: "Reinicio completo de WildFly (18, 23 o ambos) mediante CyberArk CCP"
   hosts: all
   gather_facts: false
 
@@ -8,32 +8,32 @@
     - vars/main.yml
 
   vars:
-    # Mapeamos la opcion elegida en el Survey ("18" o "23") contra el catalogo
-    wildfly_config: "{{ wildfly_procesos[wildfly_version_seleccionada | string] | default({}) }}"
-    target_process: "{{ wildfly_config.nombre | default('') }}"
-    start_script: "{{ wildfly_config.script_arranque | default('') }}"
-    # Regex exclusivo para consultas de lectura con pgrep (evita falsos positivos)
-    pgrep_regex: "java.*[w]ildfly-{{ wildfly_version_seleccionada }}"
-    # Variables para construir el resumen final legible al usuario
-    estado_inicial_texto: "DESCONOCIDO"
+    # Normalizamos la entrada del Survey a minusculas sin espacios
+    opcion_survey: "{{ wildfly_version_seleccionada | string | lower | trim }}"
+    # Convertimos la seleccion en una lista ordenada de versiones a procesar
+    versiones_a_procesar: >-
+      {{ ['18', '23'] if opcion_survey == 'ambos'
+         else [opcion_survey] if opcion_survey in ['18', '23']
+         else [] }}
+    # Variables para la bitacora y resumen ejecutivo final
+    bitacora_servicios: []
     estado_final: "NO_INICIADO"
     detalle_error: "Ciclo completado sin errores"
 
   tasks:
-    - name: Flujo completo de validacion, baja y arranque de servicio
+    - name: Flujo principal de validacion y ejecucion por version
       block:
         # -------------------------------------------------------------------------
-        # PASO 1: Validar que la opcion del Survey exista en nuestro catalogo
+        # PASO 1: Validar que la opcion del Survey sea 18, 23 o ambos
         # -------------------------------------------------------------------------
-        - name: "1. Validar version seleccionada en el Survey"
+        - name: "1. Validar opcion seleccionada en el Survey"
           ansible.builtin.assert:
             that:
-              - target_process != ''
-              - start_script != ''
-            fail_msg: "Version invalida recibida ('{{ wildfly_version_seleccionada }}'). Solo se permite 18 o 23."
+              - versiones_a_procesar | length > 0
+            fail_msg: "Opcion invalida recibida ('{{ wildfly_version_seleccionada }}'). Solo se permite '18', '23' o 'ambos'."
 
         # -------------------------------------------------------------------------
-        # PASO 2: Obtener credencial dinamica desde CyberArk CCP
+        # PASO 2: Obtener credencial dinamica desde CyberArk CCP (una sola consulta)
         # -------------------------------------------------------------------------
         - name: "2. Consultar credencial del servidor en CyberArk CCP"
           ansible.builtin.set_fact:
@@ -54,7 +54,7 @@
           no_log: true
 
         # -------------------------------------------------------------------------
-        # PASO 3: Validar conexion SSH y revisar estado general de servicios
+        # PASO 3: Validar conexion SSH y mostrar fotografia inicial del servidor
         # -------------------------------------------------------------------------
         - name: "4. Validar conectividad SSH y listar instancias WildFly activas"
           ansible.builtin.command:
@@ -63,160 +63,67 @@
           changed_when: false
           failed_when: false
 
-        - name: "Log: Estado inicial general del servidor"
+        - name: "Log: Fotografia inicial del servidor"
           ansible.builtin.debug:
             msg:
               - "Conexion SSH exitosa con usuario: {{ ssh_user }}"
-              - "Instancias WildFly detectadas al inicio:"
-              - "{{ servicios_activos_inicio.stdout_lines if servicios_activos_inicio.rc == 0 else ['Ninguna instancia de WildFly esta corriendo en este momento.'] }}"
+              - "Alcance seleccionado en Survey: {{ opcion_survey | upper }} (Versiones: {{ versiones_a_procesar | join(', ') }})"
+              - "Instancias WildFly detectadas antes de iniciar:"
+              - "{{ servicios_activos_inicio.stdout_lines if servicios_activos_inicio.rc == 0 else ['Ninguna instancia de WildFly esta corriendo actualmente.'] }}"
 
         # -------------------------------------------------------------------------
-        # PASO 4: Revisar si la version elegida esta arriba o abajo
+        # PASO 4: Ejecutar el ciclo completo (baja + arranque) por cada version
         # -------------------------------------------------------------------------
-        - name: "5. Validar estado actual de {{ target_process }}"
+        - name: "5. Ejecutar ciclo de baja y arranque por version seleccionada"
+          ansible.builtin.include_tasks: tasks/ciclo_wildfly.yml
+          loop: "{{ versiones_a_procesar }}"
+          loop_control:
+            loop_var: version_actual
+
+        # -------------------------------------------------------------------------
+        # PASO 5: Fotografia final del servidor tras completar todas las versiones
+        # -------------------------------------------------------------------------
+        - name: "6. Consultar estado final general de servicios en el servidor"
           ansible.builtin.command:
-            cmd: "pgrep -af '{{ pgrep_regex }}'"
-          register: proceso_inicial
+            cmd: "pgrep -af 'java.*[w]ildfly'"
+          register: servicios_activos_fin
           changed_when: false
           failed_when: false
 
-        - name: "6. Guardar PIDs iniciales y definir ruta de ejecucion"
-          ansible.builtin.set_fact:
-            pids_iniciales: "{{ proceso_inicial.stdout_lines | map('split', ' ') | map('first') | list if proceso_inicial.rc == 0 else [] }}"
-            estado_inicial_texto: "{{ 'ARRIBA (PID: ' + (proceso_inicial.stdout_lines | map('split', ' ') | map('first') | join(', ')) + ')' if proceso_inicial.rc == 0 else 'ABAJO (No estaba en ejecucion)' }}"
-
-        - name: "Log: Diagnostico inicial del servicio objetivo"
+        - name: "Log: Fotografia final del servidor"
           ansible.builtin.debug:
-            msg: "El servicio {{ target_process }} se encontro inicialmente: {{ estado_inicial_texto }}"
+            msg:
+              - "Instancias WildFly activas al finalizar todo el proceso:"
+              - "{{ servicios_activos_fin.stdout_lines if servicios_activos_fin.rc == 0 else ['Ninguna instancia detectada.'] }}"
 
-        # -------------------------------------------------------------------------
-        # PASO 5: Si estaba arriba, tirarlo y validar que haya bajado por completo
-        # -------------------------------------------------------------------------
-        - name: "7. Detener {{ target_process }} y validar baja (solo si estaba arriba)"
-          when: proceso_inicial.rc == 0
-          block:
-            - name: "Log: Iniciando detencion del servicio activo"
-              ansible.builtin.debug:
-                msg: "Ejecutando baja forzada (pkill -9) sobre {{ target_process }}..."
-
-            # Ejecutamos el comando literal autorizado en sudoers.
-            # Python devuelve rc -9 cuando pkill -9 cierra el subshell tras matar a WildFly.
-            - name: "Ejecutar sudo pkill -9 -f {{ target_process }}"
-              ansible.builtin.shell:
-                cmd: "printf '%s\\n' \"$PASS_CYBERARK\" | sudo -S -p '' pkill -9 -f {{ target_process }}"
-              environment:
-                PASS_CYBERARK: "{{ cyberark_retrieved_pass }}"
-              register: ejecucion_pkill
-              failed_when: ejecucion_pkill.rc not in [0, -9, 137]
-              changed_when: ejecucion_pkill.rc in [0, -9, 137]
-
-            # Validamos con reintentos que el proceso haya muerto en el sistema operativo
-            - name: "Validar que {{ target_process }} haya bajado por completo"
-              ansible.builtin.command:
-                cmd: "pgrep -af '{{ pgrep_regex }}'"
-              register: validacion_post_baja
-              changed_when: false
-              failed_when: false
-              until: validacion_post_baja.rc != 0
-              retries: 5
-              delay: 2
-
-            - name: "Confirmar que el proceso fue eliminado antes de iniciar arranque"
-              ansible.builtin.assert:
-                that:
-                  - validacion_post_baja.rc != 0
-                fail_msg: "PROCESO_NO_BAJO: Se ejecuto pkill -9, pero el PID {{ validacion_post_baja.stdout_lines }} sigue vivo. Se aborta el arranque para evitar duplicidad."
-
-            - name: "Log: Baja confirmada correctamente"
-              ansible.builtin.debug:
-                msg: "Baja confirmada: {{ target_process }} (PID anterior: {{ pids_iniciales | join(', ') }}) ya no esta en ejecucion."
-
-        # -------------------------------------------------------------------------
-        # PASO 6: Levantar el servicio (aplica tanto si lo bajamos como si ya estaba abajo)
-        # -------------------------------------------------------------------------
-        - name: "8. Levantar {{ target_process }} mediante script autorizado"
-          block:
-            - name: "Log: Iniciando arranque del servicio"
-              ansible.builtin.debug:
-                msg: "Ejecutando script de arranque: sudo /bin/sh {{ start_script }}"
-
-            # Ejecutamos el script exacto de arranque con sudo pasando la clave de forma segura
-            - name: "Ejecutar sudo /bin/sh {{ start_script }}"
-              ansible.builtin.shell:
-                cmd: "printf '%s\\n' \"$PASS_CYBERARK\" | sudo -S -p '' /bin/sh {{ start_script }}"
-              environment:
-                PASS_CYBERARK: "{{ cyberark_retrieved_pass }}"
-              register: ejecucion_arranque
-              changed_when: ejecucion_arranque.rc == 0
-
-            - name: "Log: Salida del script de arranque"
-              ansible.builtin.debug:
-                msg: "Script ejecutado (RC {{ ejecucion_arranque.rc }}). Salida: {{ ejecucion_arranque.stdout | default('Sin salida en consola') | trim }}"
-
-            # ---------------------------------------------------------------------
-            # PASO 7: Validar que el servicio haya levantado y obtener su nuevo PID
-            # ---------------------------------------------------------------------
-            - name: "Validar que {{ target_process }} este arriba (esperando inicializacion JVM)"
-              ansible.builtin.command:
-                cmd: "pgrep -af '{{ pgrep_regex }}'"
-              register: validacion_post_arranque
-              changed_when: false
-              failed_when: false
-              # Consulta cada 5 segundos hasta por 30 segundos esperando que aparezca el proceso (rc == 0)
-              until: validacion_post_arranque.rc == 0
-              retries: 6
-              delay: 5
-
-            - name: "Confirmar que el servicio quedo activo en el servidor"
-              ansible.builtin.assert:
-                that:
-                  - validacion_post_arranque.rc == 0
-                fail_msg: "FALLO_ARRANQUE: Se ejecuto {{ start_script }}, pero tras 30 segundos no se detecto ningun proceso activo para {{ target_process }}."
-
-            - name: "Guardar nuevos PIDs levantados y actualizar estado final"
-              ansible.builtin.set_fact:
-                pids_finales: "{{ validacion_post_arranque.stdout_lines | map('split', ' ') | map('first') | list }}"
-                estado_final: "LEVANTADO_EXITOSAMENTE"
-
-            # Consultamos el estado general de ambas instancias para evidencia en auditoria
-            - name: "Consultar estado final general de servicios en el servidor"
-              ansible.builtin.command:
-                cmd: "pgrep -af 'java.*[w]ildfly'"
-              register: servicios_activos_fin
-              changed_when: false
-              failed_when: false
-
-            - name: "Log: Confirmacion de arranque exitoso"
-              ansible.builtin.debug:
-                msg:
-                  - "Servicio levantado correctamente: {{ target_process }} con nuevo PID: {{ pids_finales | join(', ') }}"
-                  - "Instancias WildFly activas al finalizar:"
-                  - "{{ servicios_activos_fin.stdout_lines if servicios_activos_fin.rc == 0 else ['Ninguna instancia detectada.'] }}"
+        - name: "7. Marcar ejecucion global como exitosa"
+          ansible.builtin.set_fact:
+            estado_final: "COMPLETADO_EXITOSAMENTE"
 
       # ---------------------------------------------------------------------------
-      # MANEJO DE ERRORES: Traduce cualquier fallo tecnico a un mensaje claro
+      # MANEJO DE ERRORES: Identifica exactamente que version y que paso fallo
       # ---------------------------------------------------------------------------
       rescue:
         - name: "Identificar motivo claro del error"
           ansible.builtin.set_fact:
             estado_final: "ERROR"
             detalle_error: >-
-              {%- if 'Version invalida' in (ansible_failed_result.msg | default('')) -%}
-                Error en Survey: La opcion '{{ wildfly_version_seleccionada }}' no es valida. Selecciona 18 o 23.
+              {%- if 'Opcion invalida' in (ansible_failed_result.msg | default('')) -%}
+                Error en Survey: La opcion '{{ wildfly_version_seleccionada }}' no es valida. Selecciona 18, 23 o ambos.
               {%- elif 'CyberArk CCP' in (ansible_failed_task.name | default('')) -%}
                 Error en CyberArk CCP: No se pudo obtener la credencial (Safe: {{ safe | default('N/A') }}, Objeto: {{ object_name | default('N/A') }}). Valida permisos del AppID o disponibilidad de CCP.
               {%- elif 'Validar conectividad SSH' in (ansible_failed_task.name | default('')) -%}
-                Error de Conexion SSH: No se pudo establecer sesion con {{ inventory_hostname }} usando el usuario '{{ ssh_user }}'. Revisa conectividad de red o vigencia de la clave en PAM.
+                Error de Conexion SSH: No se pudo establecer sesion con {{ inventory_hostname }} usando el usuario '{{ ssh_user }}'. Revisa red o vigencia de clave en PAM.
               {%- elif 'Ejecutar sudo pkill' in (ansible_failed_task.name | default('')) -%}
-                Error de Permisos PAM (sudoers) al detener: El servidor rechazo el comando pkill (RC {{ ansible_failed_result.rc | default('N/A') }}). Detalle: {{ ansible_failed_result.stderr | default('Permiso denegado') | trim }}.
+                Error de Permisos PAM (sudoers) al detener WildFly {{ version_actual | default('') }}: El servidor rechazo pkill (RC {{ ansible_failed_result.rc | default('N/A') }}). Detalle: {{ ansible_failed_result.stderr | default('Permiso denegado') | trim }}.
               {%- elif 'PROCESO_NO_BAJO' in (ansible_failed_result.msg | default('')) -%}
-                Error al detener: {{ target_process }} no respondio a kill -9 y sigue activo. No se ejecuto el arranque.
-              {%- elif 'Ejecutar sudo /bin/sh' in (ansible_failed_task.name | default('')) -%}
-                Error al ejecutar script de arranque ({{ start_script }}): Puede ser falta de permisos en sudoers para este script o error interno del .sh (RC {{ ansible_failed_result.rc | default('N/A') }}). Detalle: {{ ansible_failed_result.stderr | default(ansible_failed_result.stdout | default('Sin detalle')) | trim }}.
+                Error al detener WildFly {{ version_actual | default('') }}: No respondio a kill -9 y sigue activo. Se detuvo el proceso para evitar duplicidad.
+              {%- elif 'Ejecutar arranque' in (ansible_failed_task.name | default('')) -%}
+                Error al levantar WildFly {{ version_actual | default('') }}: Fallo el script de arranque (RC {{ ansible_failed_result.rc | default('N/A') }}). Detalle: {{ ansible_failed_result.stderr | default(ansible_failed_result.stdout | default('Permiso denegado o error en script')) | trim }}.
               {%- elif 'FALLO_ARRANQUE' in (ansible_failed_result.msg | default('')) -%}
-                El script {{ start_script }} termino, pero {{ target_process }} no levanto despues de 30 segundos. Revisa el server.log de WildFly.
+                Error post-arranque en WildFly {{ version_actual | default('') }}: El script termino, pero el proceso Java no levanto tras 30 segundos. Revisa server.log.
               {%- else -%}
-                Fallo inesperado en el paso '{{ ansible_failed_task.name | default('Desconocido') }}': {{ ansible_failed_result.msg | default('Revisa conectividad con el nodo') }}.
+                Fallo inesperado en '{{ ansible_failed_task.name | default('Desconocido') }}': {{ ansible_failed_result.msg | default('Revisa conectividad con el nodo') }}.
               {%- endif -%}
 
         - name: "Mostrar mensaje de error normalizado"
@@ -224,7 +131,7 @@
             msg: "[FALLO EN {{ inventory_hostname }}] {{ detalle_error }}"
 
       # ---------------------------------------------------------------------------
-      # RESUMEN FINAL: Siempre se imprime al terminar cada servidor
+      # RESUMEN FINAL: Siempre imprime el desglose por cada servicio procesado
       # ---------------------------------------------------------------------------
       always:
         - name: "Resumen ejecutivo de ejecucion"
@@ -232,10 +139,9 @@
             msg:
               - "=================================================="
               - "Servidor: {{ inventory_hostname }}"
-              - "Servicio solicitado: {{ target_process }}"
-              - "Estado inicial: {{ estado_inicial_texto }}"
-              - "PID(s) detenidos: {{ pids_iniciales | default([]) | join(', ') if (pids_iniciales | default([]) | length > 0) else 'Ninguno (ya estaba abajo)' }}"
-              - "PID(s) nuevos activos: {{ pids_finales | default([]) | join(', ') if (pids_finales | default([]) | length > 0) else 'Ninguno' }}"
-              - "Resultado final: {{ estado_final }}"
-              - "Detalle: {{ detalle_error }}"
+              - "Opcion seleccionada: {{ opcion_survey | upper }}"
+              - "Resultado global: {{ estado_final }}"
+              - "Detalle por servicio:"
+              - "{{ bitacora_servicios if bitacora_servicios | length > 0 else ['Ningun servicio alcanzo a completar el ciclo.'] }}"
+              - "Diagnostico: {{ detalle_error }}"
               - "=================================================="
