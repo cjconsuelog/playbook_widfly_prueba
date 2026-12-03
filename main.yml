@@ -61,7 +61,9 @@
             cmd: "pgrep -af 'java.*[w]ildfly'"
           register: servicios_activos_inicio
           changed_when: false
-          failed_when: false
+          failed_when: servicios_activos_inicio is unreachable
+          ignore_unreachable: true
+          check_mode: false
 
         - name: "Log: Fotografia inicial del servidor"
           ansible.builtin.debug:
@@ -134,6 +136,13 @@
       # RESUMEN FINAL: Siempre imprime el desglose por cada servicio procesado
       # ---------------------------------------------------------------------------
       always:
+        - name: "Limpiar credenciales de memoria"
+          ansible.builtin.set_fact:
+            cyberark_retrieved_pass: ""
+            ansible_password: ""
+          no_log: true
+
+
         - name: "Resumen ejecutivo de ejecucion"
           ansible.builtin.debug:
             msg:
